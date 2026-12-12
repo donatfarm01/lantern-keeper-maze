@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Lantern Keeper — a maze in the dark</title>
+<style>
+ html,body{margin:0;height:100%;background:#0b0e1a;color:#e8e3d3;font-family:Georgia,'Times New Roman',serif;overflow:hidden}
+ #wrap{display:flex;flex-direction:column;align-items:center;height:100%}
+ header{width:960px;display:flex;justify-content:space-between;align-items:baseline;padding:10px 4px 4px}
+ h1{font-size:26px;margin:0;letter-spacing:2px;color:#f4c95d}
+ #hud{font-size:16px;color:#cfd6e4}
+ #hud b{color:#f4c95d}
+ canvas{background:#11162a;border:2px solid #3a4266;border-radius:8px;box-shadow:0 0 40px #000}
+ footer{width:960px;font-size:14px;color:#8b93ad;padding:6px 4px;display:flex;justify-content:space-between}
+ button{background:#2a3157;color:#e8e3d3;border:1px solid #f4c95d;border-radius:6px;padding:4px 14px;font-family:inherit;font-size:14px;cursor:pointer}
+ button:hover{background:#3a4266}
+</style></head><body>
+<div id="wrap">
+ <header><h1>🏮 LANTERN KEEPER</h1><div id="hud"></div></header>
+ <canvas id="cv" width="960" height="600"></canvas>
+ <footer><span>WASD / arrows to walk · click a lit tile to path there · collect 3 brass keys, then reach the glowing door · oil flasks refill your lantern</span>
+ <span><button id="newBtn">New maze (N)</button> <button id="sndBtn">Sound: on</button></span></footer>
+</div>
+<script>
+'use strict';
+// Lantern Keeper: a fog-of-war maze. Your lantern lights a small radius; the
+// minimap only fills where you have actually been. Three brass keys open the
+// exit door. Every run is timed and step-counted; levels grow the maze.
+const cv=document.getElementById('cv'),ctx=cv.getContext('2d'),hud=document.getElementById('hud');
+const params=new URLSearchParams(location.search);
+const SHOT=params.get('shot');
+let seed=parseInt(params.get('seed')||'7',10)||7;
+function rng(){seed=(seed*1103515245+12345)&0x7fffffff;return seed/0x7fffffff;}
+let level=1,cols,rows,grid,px,py,exitX,exitY,keys,flasks,got,explored,steps,t0,elapsed,state,oil,path,pathTimer,sound=true,audio=null;
+const TILE=30,VIEW_W=21,VIEW_H=20; // viewport tiles; canvas 960x600, minimap on right
+function genMaze(c,r){
+  const g=Array.from({length:r},()=>Array(c).fill(1));
+  const stack=[[1,1]];g[1][1]=0;
+  const dirs=[[2,0],[-2,0],[0,2],[0,-2]];
+  while(stack.length){
+    const [x,y]=stack[stack.length-1];
+    const opts=dirs.filter(([dx,dy])=>{const nx=x+dx,ny=y+dy;return nx>0&&ny>0&&nx<c-1&&ny<r-1&&g[ny][nx]===1;});
+    if(!opts.length){stack.pop();continue;}
+    const [dx,dy]=opts[Math.floor(rng()*opts.length)];
+    g[y+dy/2][x+dx/2]=0;g[y+dy][x+dx]=0;stack.push([x+dx,y+dy]);
+  }
+  // knock a few loops so it is not a pure tree
+  for(let i=0;i<c*r/28;i++){const x=1+Math.floor(rng()*(c-2)),y=1+Math.floor(rng()*(r-2));if(g[y][x]===1&&((g[y][x-1]===0&&g[y][x+1]===0)||(g[y-1][x]===0&&g[y+1][x]===0)))g[y][x]=0;}
+  return g;
+}
+function farCells(g,c,r,n,minD){
+  const dist=Array.from({length:r},()=>Array(c).fill(-1));const q=[[1,1]];dist[1][1]=0;
+  while(q.length){const [x,y]=q.shift();for(const[dx,dy]of[[1,0],[-1,0],[0,1],[0,-1]]){const nx=x+dx,ny=y+dy;if(nx>=0&&ny>=0&&nx<c&&ny<r&&g[ny][nx]===0&&dist[ny][nx]<0){dist[ny][nx]=dist[y][x]+1;q.push([nx,ny]);}}}
+  const cells=[];for(let y=0;y<r;y++)for(let x=0;x<c;x++)if(dist[y][x]>=minD)cells.push([x,y,dist[y][x]]);
+  cells.sort((a,b)=>b[2]-a[2]);const picked=[];
+  for(const cell of cells){if(picked.length>=n)break;if(picked.every(p=>Math.abs(p[0]-cell[0])+Math.abs(p[1]-cell[1])>6))picked.push(cell);}
+  return picked;
+}
+function newLevel(lv){
+  level=lv;cols=21+lv*4;rows=15+lv*2;if(cols%2===0)cols++;if(rows%2===0)rows++;
+  grid=genMaze(cols,rows);px=1;py=1;got=0;steps=0;oil=100;path=[];state='play';
+  const far=farCells(grid,cols,rows,8,10);
+  exitX=far[0][0];exitY=far[0][1];
+  keys=far.slice(1,4).map(([x,y])=>({x,y,taken:false}));
+  flasks=far.slice(4,7).map(([x,y])=>({x,y,taken:false}));
+  explored=Array.from({length:rows},()=>Array(cols).fill(false));
+  t0=performance.now();elapsed=0;reveal();
+}
+function reveal(){
+  const R=oil>25?4:3;
+  for(let y=py-R;y<=py+R;y++)for(let x=px-R;x<=px+R;x++)
+    if(x>=0&&y>=0&&x<cols&&y<rows&&(x-px)*(x-px)+(y-py)*(y-py)<=R*R+2)explored[y][x]=true;
+}
+function beep(f,d){if(!sound)return;try{audio=audio||new(window.AudioContext||window.webkitAudioContext)();const o=audio.createOscillator(),g=audio.createGain();o.frequency.value=f;o.type='sine';g.gain.setValueAtTime(.12,audio.currentTime);g.gain.exponentialRampToValueAtTime(.001,audio.currentTime+d);o.connect(g).connect(audio.destination);o.start();o.stop(audio.currentTime+d);}catch(e){}}
+function tryMove(dx,dy){
+  if(state!=='play')return;
+  const nx=px+dx,ny=py+dy;
+  if(nx<0||ny<0||nx>=cols||ny>=rows||grid[ny][nx]===1){beep(90,.07);return;}
+  px=nx;py=ny;steps++;oil=Math.max(0,oil-0.35);beep(220+((steps*37)%120),.05);reveal();
+  for(const k of keys)if(!k.taken&&k.x===px&&k.y===py){k.taken=true;got++;beep(880,.18);setTimeout(()=>beep(1320,.22),90);}
+  for(const f of flasks)if(!f.taken&&f.x===px&&f.y===py){f.taken=true;oil=Math.min(100,oil+45);beep(520,.15);}
+  if(px===exitX&&py===exitY){
+    if(got>=3){state='win';elapsed=(performance.now()-t0)/1000;beep(660,.3);setTimeout(()=>beep(990,.4),160);}
+    else beep(140,.2);
+  }
+}
+function bfs(tx,ty){
+  const prev=new Map(),q=[[px,py]];prev.set(px+','+py,null);
+  while(q.length){const[x,y]=q.shift();if(x===tx&&y===ty)break;
+    for(const[dx,dy]of[[1,0],[-1,0],[0,1],[0,-1]]){const nx=x+dx,ny=y+dy,k=nx+','+ny;
+      if(nx>=0&&ny>=0&&nx<cols&&ny<rows&&grid[ny][nx]===0&&explored[ny][nx]&&!prev.has(k)){prev.set(k,[x,y]);q.push([nx,ny]);}}}
+  if(!prev.has(tx+','+ty))return[];
+  const p=[];let cur=[tx,ty];while(cur){p.unshift(cur);cur=prev.get(cur[0]+','+cur[1]);}return p.slice(1);
+}
+cv.addEventListener('click',e=>{
+  if(state==='title'){newLevel(1);return;}
+  if(state==='win'){newLevel(level+1);return;}
+  const r=cv.getBoundingClientRect();
+  const camX=clamp(px-Math.floor(VIEW_W/2),0,Math.max(0,cols-VIEW_W));
+  const camY=clamp(py-Math.floor(VIEW_H/2),0,Math.max(0,rows-VIEW_H));
+  const tx=camX+Math.floor((e.clientX-r.left)/TILE),ty=camY+Math.floor((e.clientY-r.top)/TILE);
+  path=bfs(tx,ty);
+});
+function clamp(v,a,b){return Math.max(a,Math.min(b,v));}
+addEventListener('keydown',e=>{
+  const k=e.key.toLowerCase();
+  if(state==='title'&&(k===' '||k==='enter')){newLevel(1);e.preventDefault();return;}
+  if(state==='win'&&(k===' '||k==='enter')){newLevel(level+1);e.preventDefault();return;}
+  if(k==='n'){seed=(seed*31+17)&0x7fffffff;newLevel(level);return;}
+  path=[];
+  if(k==='arrowup'||k==='w')tryMove(0,-1);
+  else if(k==='arrowdown'||k==='s')tryMove(0,1);
+  else if(k==='arrowleft'||k==='a')tryMove(-1,0);
+  else if(k==='arrowright'||k==='d')tryMove(1,0);
+  else return;
+  e.preventDefault();
+});
+document.getElementById('newBtn').onclick=()=>{seed=(seed*31+17)&0x7fffffff;newLevel(level);};
+document.getElementById('sndBtn').onclick=e=>{sound=!sound;e.target.textContent='Sound: '+(sound?'on':'off');};
+function draw(){
+  ctx.fillStyle='#0b0e1a';ctx.fillRect(0,0,960,600);
+  if(state==='title'){
+    // show the maze dimly behind the title so the cover shot reads as a game
+    drawWorld(true);
+    ctx.fillStyle='rgba(5,7,16,.72)';ctx.fillRect(0,0,960,600);
+    ctx.textAlign='center';ctx.fillStyle='#f4c95d';ctx.font='bold 64px Georgia';
+    ctx.fillText('🏮 LANTERN KEEPER',480,220);
+    ctx.fillStyle='#e8e3d3';ctx.font='22px Georgia';
+    ctx.fillText('The maze is dark. Your lantern is small. The map fills only where you walk.',480,280);
+    ctx.fillText('Find 3 brass keys 🔑, keep your oil alive, and reach the glowing door.',480,316);
+    ctx.font='bold 26px Georgia';ctx.fillStyle='#ffd97a';
+    ctx.fillText('Press SPACE or click to enter',480,400);
+    ctx.font='17px Georgia';ctx.fillStyle='#8b93ad';
+    ctx.fillText('WASD / arrows · click a lit tile to path there · N for a new maze',480,445);
+    hud.innerHTML='';return;
+  }
+  drawWorld(false);
+  const t=state==='win'?elapsed:(performance.now()-t0)/1000;
+  hud.innerHTML=`Level <b>${level}</b> · 🔑 <b>${got}/3</b> · ⏱ <b>${t.toFixed(1)}s</b> · 👣 <b>${steps}</b> · 🪔 oil <b>${Math.round(oil)}%</b>`;
+  if(state==='win'){
+    ctx.fillStyle='rgba(5,7,16,.68)';ctx.fillRect(0,0,960,600);ctx.textAlign='center';
+    ctx.fillStyle='#f4c95d';ctx.font='bold 56px Georgia';ctx.fillText('🚪 YOU FOUND THE WAY OUT!',480,240);
+    ctx.fillStyle='#e8e3d3';ctx.font='26px Georgia';
+    ctx.fillText(`Level ${level} cleared in ${elapsed.toFixed(1)} seconds · ${steps} steps · oil ${Math.round(oil)}% left`,480,310);
+    ctx.font='bold 24px Georgia';ctx.fillStyle='#ffd97a';
+    ctx.fillText('Press SPACE for a bigger, darker maze',480,390);
+  }
+}
+function drawWorld(dim){
+  const camX=clamp(px-Math.floor(VIEW_W/2),0,Math.max(0,cols-VIEW_W));
+  const camY=clamp(py-Math.floor(VIEW_H/2),0,Math.max(0,rows-VIEW_H));
+  const R=oil>25?4:3;
+  for(let vy=0;vy<VIEW_H;vy++)for(let vx=0;vx<VIEW_W;vx++){
+    const x=camX+vx,y=camY+vy;if(x>=cols||y>=rows)continue;
+    const d2=(x-px)*(x-px)+(y-py)*(y-py);
+    const lit=dim||d2<=R*R+2, seen=explored[y][x];
+    if(!lit&&!seen){ctx.fillStyle='#070a14';ctx.fillRect(vx*TILE,vy*TILE,TILE,TILE);continue;}
+    const wall=grid[y][x]===1;
+    ctx.fillStyle=wall?(lit?'#46507c':'#232a47'):(lit?'#1c2340':'#121830');
+    ctx.fillRect(vx*TILE,vy*TILE,TILE,TILE);
+    if(wall&&lit){ctx.fillStyle='#5a6694';ctx.fillRect(vx*TILE,vy*TILE,TILE,4);}
+    if(!wall&&lit){ctx.fillStyle='rgba(244,201,93,.07)';ctx.fillRect(vx*TILE,vy*TILE,TILE,TILE);}
+  }
+  const dot=(x,y,emoji,size)=>{if(x<camX||y<camY||x>=camX+VIEW_W||y>=camY+VIEW_H)return;
+    if(!dim&&!explored[y][x])return;ctx.font=size+'px serif';ctx.textAlign='center';
+    ctx.fillText(emoji,(x-camX)*TILE+TILE/2,(y-camY)*TILE+TILE/2+size/3);};
+  // exit door glows through explored tiles
+  dot(exitX,exitY,got>=3?'🚪':'🔒',26);
+  for(const k of keys)if(!k.taken)dot(k.x,k.y,'🔑',22);
+  for(const f of flasks)if(!f.taken)dot(f.x,f.y,'🫙',20);
+  // lantern glow
+  const gx=(px-camX)*TILE+TILE/2,gy=(py-camY)*TILE+TILE/2;
+  const grad=ctx.createRadialGradient(gx,gy,10,gx,gy,R*TILE+30);
+  grad.addColorStop(0,'rgba(255,190,80,.34)');grad.addColorStop(1,'rgba(255,190,80,0)');
+  ctx.fillStyle=grad;ctx.fillRect(0,0,VIEW_W*TILE,VIEW_H*TILE);
+  dot(px,py,'🧑',26);dot(px,py,'🏮',18);
+  // minimap: only explored tiles, fills as you go
+  const mx=VIEW_W*TILE+18,my=18,mw=960-mx-14,mh=300;
+  ctx.fillStyle='#0e1326';ctx.fillRect(mx-6,my-6,mw+12,mh+34);
+  ctx.strokeStyle='#3a4266';ctx.strokeRect(mx-6,my-6,mw+12,mh+34);
+  ctx.fillStyle='#f4c95d';ctx.font='bold 15px Georgia';ctx.textAlign='left';
+  ctx.fillText('MAP — fills as you walk',mx,my+12);
+  const s=Math.min(mw/cols,(mh-24)/rows);
+  for(let y=0;y<rows;y++)for(let x=0;x<cols;x++){
+    if(!explored[y][x]&&!dim)continue;
+    ctx.fillStyle=grid[y][x]===1?'#46507c':'#2c3a66';
+    ctx.fillRect(mx+x*s,my+20+y*s,Math.ceil(s),Math.ceil(s));
+  }
+  ctx.fillStyle='#ffd97a';ctx.fillRect(mx+px*s-2,my+20+py*s-2,5,5);
+  if(explored[exitY][exitX]||dim){ctx.fillStyle='#7dff8a';ctx.fillRect(mx+exitX*s-2,my+20+exitY*s-2,5,5);}
+  for(const k of keys)if(!k.taken&&explored[k.y][k.x]){ctx.fillStyle='#ffb84d';ctx.fillRect(mx+k.x*s-2,my+20+k.y*s-2,4,4);}
+  // oil bar + legend under minimap
+  const oy=my+mh+52;
+  ctx.fillStyle='#e8e3d3';ctx.font='15px Georgia';ctx.fillText('Lantern oil',mx,oy);
+  ctx.fillStyle='#232a47';ctx.fillRect(mx,oy+8,mw,14);
+  ctx.fillStyle=oil>25?'#f4c95d':'#e05252';ctx.fillRect(mx,oy+8,mw*oil/100,14);
+  ctx.fillStyle='#8b93ad';ctx.font='14px Georgia';
+  ctx.fillText('🔑 key   🫙 oil   🚪 exit',mx,oy+52);
+  ctx.fillText(got>=3?'The door is open — go!':'Door needs 3 keys ('+got+'/3)',mx,oy+76);
+}
+function loop(){
+  if(state==='play'&&path.length){
+    if(!pathTimer||performance.now()-pathTimer>110){
+      pathTimer=performance.now();const[tx,ty]=path[0];
+      if(Math.abs(tx-px)+Math.abs(ty-py)===1){tryMove(tx-px,ty-py);path.shift();}
+      else path=[];
+    }
+  }
+  draw();requestAnimationFrame(loop);
+}
+// deterministic screenshot states: ?shot=start|play|end&seed=N
+newLevel(1);
+if(SHOT==='start'){state='title';for(let y=0;y<rows;y++)for(let x=0;x<cols;x++)explored[y][x]=true;}
+else if(SHOT==='play'){
+  // walk a real BFS route partway so fog, map and HUD show a run in progress
+  const route=bfs(exitX,exitY).length?bfs(exitX,exitY):[];
+  const full=[];{const prev=new Map(),q=[[1,1]];prev.set('1,1',null);
+    while(q.length){const[x,y]=q.shift();if(x===exitX&&y===exitY)break;
+      for(const[dx,dy]of[[1,0],[-1,0],[0,1],[0,-1]]){const nx=x+dx,ny=y+dy,k=nx+','+ny;
+        if(nx>=0&&ny>=0&&nx<cols&&ny<rows&&grid[ny][nx]===0&&!prev.has(k)){prev.set(k,[x,y]);q.push([nx,ny]);}}}
+    let cur=[exitX,exitY];while(cur){full.unshift(cur);cur=prev.get(cur[0]+','+cur[1]);}}
+  const upto=Math.floor(full.length*0.55);
+  for(let i=1;i<upto;i++)tryMove(full[i][0]-px,full[i][1]-py);
+  t0=performance.now()-42000;
+}
+else if(SHOT==='end'){got=3;steps=148;oil=41;elapsed=96.4;state='win';
+  for(let y=0;y<rows;y++)for(let x=0;x<cols;x++)explored[y][x]=true;px=exitX;py=exitY;}
+else state='title';
+loop();
+</script></body></html>
